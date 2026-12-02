@@ -1,6 +1,8 @@
 import * as core from '@actions/core'
 import * as k8s from '@kubernetes/client-node'
 import { ContainerInfo, Registry } from 'hooklib'
+import * as fs from 'fs'
+import * as path from 'path'
 import * as stream from 'stream'
 import {
   getJobPodName,
@@ -16,7 +18,9 @@ import {
   mergeObjectMeta,
   useKubeScheduler,
   fixArgs,
-  sleep
+  sleep,
+  writeDetachedStepScripts,
+  DetachedStepPaths
 } from './utils'
 
 const kc = new k8s.KubeConfig()
@@ -383,6 +387,7 @@ export async function execPodStep(
   command = fixArgs(command)
   // Exec returns a websocket. If websocket fails, we should reject the promise. Otherwise, websocket will call a callback. Since at that point, websocket is not failing, we can safely resolve or reject the promise.
   await new Promise(function (resolve, reject) {
+    let settled = false
     exec
       .exec(
         namespace(),
@@ -394,6 +399,7 @@ export async function execPodStep(
         stdin ?? null,
         false /* tty */,
         resp => {
+          settled = true
           // kube.exec returns an error if exit code is not 0, but we can't actually get the exit code
           if (resp.status === 'Success') {
             resolve(resp.code)
@@ -408,10 +414,253 @@ export async function execPodStep(
           }
         }
       )
+      // eslint-disable-next-line github/no-then
+      .then(conn => {
+        // The status arrives before the close. A close without one means the
+        // connection was cut (e.g. the API server went away). Without this the
+        // promise never settles, node runs out of work and exits 0.
+        conn.on('close', (code, reason) => {
+          if (!settled) {
+            reject(
+              new Error(
+                `exec connection closed before the command reported an exit status (websocket ${code} ${reason})`
+              )
+            )
+          }
+        })
+      })
       // If exec.exec fails, explicitly reject the outer promise
       // eslint-disable-next-line github/no-then
       .catch(e => reject(e))
   })
+}
+
+const DETACHED_STEP_POLL_INTERVAL_MS = 250
+const DETACHED_STEP_POD_CHECK_INTERVAL_MS = 15 * 1000
+const DETACHED_STEP_LAUNCH_SETTLE_MS = 2 * 1000
+const DETACHED_STEP_CANCEL_GRACE_MS = 5 * 1000
+
+// Runs a command in the pod without holding an exec connection open for the
+// length of the step (see writeDetachedStepScripts). Output is streamed from
+// files on the shared work volume and the exit code is returned.
+export async function execPodStepDetached(
+  command: string[],
+  podName: string,
+  containerName: string
+): Promise<number> {
+  const paths = writeDetachedStepScripts(fixArgs(command))
+  const stdout = new FileTail(path.join(paths.runnerDir, 'out'), process.stdout)
+  const stderr = new FileTail(path.join(paths.runnerDir, 'err'), process.stderr)
+  const pump = (): void => {
+    stdout.pump()
+    stderr.pump()
+  }
+
+  // The runner signals the hook to cancel a step. Handling the signal keeps
+  // node alive long enough to stop the step in the pod.
+  let cancelled = false
+  const onSignal = (): void => {
+    cancelled = true
+  }
+  process.on('SIGINT', onSignal)
+  process.on('SIGTERM', onSignal)
+
+  try {
+    await launchDetachedStep(paths, podName, containerName)
+    const initialRestarts = await getContainerRestartCount(
+      podName,
+      containerName
+    )
+    let lastPodCheck = Date.now()
+    let cancelDeadline: number | undefined
+
+    while (true) {
+      pump()
+      const exitCode = readDetachedStepExitCode(paths.runnerDir)
+      if (exitCode !== undefined) {
+        pump()
+        return exitCode
+      }
+
+      if (cancelled && cancelDeadline === undefined) {
+        cancelDeadline = Date.now() + DETACHED_STEP_CANCEL_GRACE_MS
+        try {
+          await execPodStep(
+            ['sh', `${paths.containerDir}/kill.sh`],
+            podName,
+            containerName
+          )
+        } catch (err) {
+          core.debug(`stopping the step failed: ${err}`)
+        }
+      }
+      if (cancelDeadline !== undefined && Date.now() > cancelDeadline) {
+        throw new Error('the step was cancelled')
+      }
+
+      if (Date.now() - lastPodCheck >= DETACHED_STEP_POD_CHECK_INTERVAL_MS) {
+        lastPodCheck = Date.now()
+        const gone = await getDetachedStepContainerGone(
+          podName,
+          containerName,
+          initialRestarts
+        )
+        if (gone) {
+          pump()
+          const lateExitCode = readDetachedStepExitCode(paths.runnerDir)
+          if (lateExitCode !== undefined) {
+            return lateExitCode
+          }
+          throw new Error(`${gone} before the step finished`)
+        }
+      }
+
+      await sleep(DETACHED_STEP_POLL_INTERVAL_MS)
+    }
+  } finally {
+    process.off('SIGINT', onSignal)
+    process.off('SIGTERM', onSignal)
+    stdout.close()
+    stderr.close()
+    fs.rmSync(paths.runnerDir, { recursive: true, force: true })
+  }
+}
+
+async function launchDetachedStep(
+  paths: DetachedStepPaths,
+  podName: string,
+  containerName: string
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await execPodStep(
+        ['sh', `${paths.containerDir}/launch.sh`],
+        podName,
+        containerName
+      )
+      return
+    } catch (err) {
+      // The exec can fail after launch.sh already started the step, if the
+      // connection dropped before the status came back. Retrying then would
+      // run the step twice, so check for the pid file first.
+      await sleep(DETACHED_STEP_LAUNCH_SETTLE_MS)
+      if (fs.existsSync(path.join(paths.runnerDir, 'pid'))) {
+        return
+      }
+      if (attempt >= MAX_RETRIES) {
+        throw err
+      }
+      core.debug(`launching the step failed (${err}), retrying`)
+    }
+  }
+}
+
+export function readDetachedStepExitCode(
+  runnerDir: string
+): number | undefined {
+  let content: string
+  try {
+    content = fs.readFileSync(path.join(runnerDir, 'rc'), 'utf8')
+  } catch {
+    return undefined
+  }
+  const exitCode = parseInt(content.trim(), 10)
+  if (Number.isNaN(exitCode)) {
+    throw new Error(`the step wrote an invalid exit code: ${content}`)
+  }
+  return exitCode
+}
+
+async function getContainerRestartCount(
+  podName: string,
+  containerName: string
+): Promise<number> {
+  try {
+    const pod = await getPodByName(podName)
+    return (
+      pod.status?.containerStatuses?.find(c => c.name === containerName)
+        ?.restartCount ?? 0
+    )
+  } catch (err) {
+    core.debug(`could not read pod ${podName}: ${err}`)
+    return 0
+  }
+}
+
+// Returns why the step's process can no longer finish, or undefined if the
+// container is still running it. API errors count as still running: the
+// API server being briefly unavailable is exactly what this rides out.
+async function getDetachedStepContainerGone(
+  podName: string,
+  containerName: string,
+  initialRestarts: number
+): Promise<string | undefined> {
+  let pod: k8s.V1Pod
+  try {
+    pod = await getPodByName(podName)
+  } catch (err) {
+    if (err instanceof k8s.HttpError && err.statusCode === 404) {
+      return `pod ${podName} was deleted`
+    }
+    core.debug(`could not read pod ${podName}: ${err}`)
+    return undefined
+  }
+  const status = pod.status?.containerStatuses?.find(
+    c => c.name === containerName
+  )
+  const terminated = status?.state?.terminated
+  if (terminated) {
+    return `container ${containerName} exited (${
+      terminated.reason ?? 'unknown reason'
+    }, exit code ${terminated.exitCode})`
+  }
+  if ((status?.restartCount ?? 0) > initialRestarts) {
+    return `container ${containerName} restarted`
+  }
+  return undefined
+}
+
+// Copies whatever has been appended to a file since the last pump.
+export class FileTail {
+  private fd: number | undefined
+  private position = 0
+  private readonly buffer = Buffer.alloc(64 * 1024)
+
+  constructor(
+    private readonly filePath: string,
+    private readonly out: stream.Writable
+  ) {}
+
+  pump(): void {
+    if (this.fd === undefined) {
+      try {
+        this.fd = fs.openSync(this.filePath, 'r')
+      } catch {
+        return // the step hasn't created it yet
+      }
+    }
+    while (true) {
+      const bytesRead = fs.readSync(
+        this.fd,
+        this.buffer,
+        0,
+        this.buffer.length,
+        this.position
+      )
+      if (bytesRead === 0) {
+        return
+      }
+      this.position += bytesRead
+      this.out.write(Buffer.from(this.buffer.subarray(0, bytesRead)))
+    }
+  }
+
+  close(): void {
+    if (this.fd !== undefined) {
+      fs.closeSync(this.fd)
+      this.fd = undefined
+    }
+  }
 }
 
 export async function waitForJobToComplete(jobName: string): Promise<void> {

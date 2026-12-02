@@ -165,6 +165,74 @@ exec ${environmentPrefix} ${entryPoint} ${
   }
 }
 
+export interface DetachedStepPaths {
+  runnerDir: string
+  containerDir: string
+}
+
+// Writes the scripts that run a step detached from the exec connection.
+// launch.sh starts body.sh in the background and returns right away, so the
+// exec that runs it is short-lived. body.sh runs the step with its output
+// redirected to files on the shared work volume, then writes the exit code to
+// `rc`. The runner reads those files from its side of the volume, so an exec
+// connection dropping (e.g. an EKS API server being replaced) can't cut the
+// step short. kill.sh signals the step's process group on cancellation.
+export function writeDetachedStepScripts(
+  command: string[],
+  containerTempDir = '/__w/_temp'
+): DetachedStepPaths {
+  const id = uuidv4()
+  const runnerDir = path.join(process.env.RUNNER_TEMP as string, '_step', id)
+  const containerDir = `${containerTempDir}/_step/${id}`
+  fs.mkdirSync(runnerDir, { recursive: true })
+  // The job container can run as a different user than the runner
+  fs.chmodSync(runnerDir, 0o777)
+
+  const dir = `d=${shlex.quote(containerDir)}`
+  // body.sh outlives a TERM so it can still record the exit code: it forwards
+  // the signal to the step and waits again until the step has really exited.
+  fs.writeFileSync(
+    path.join(runnerDir, 'body.sh'),
+    `#!/bin/sh
+${dir}
+${shlex.join(command)} >"$d/out" 2>"$d/err" </dev/null &
+child=$!
+trap 'kill -s TERM "$child" 2>/dev/null' TERM
+wait "$child"
+rc=$?
+while kill -0 "$child" 2>/dev/null; do
+  wait "$child"
+  rc=$?
+done
+echo "$rc" >"$d/rc.tmp" && mv "$d/rc.tmp" "$d/rc"
+`
+  )
+  // setsid makes the step its own process group so kill.sh can signal the
+  // whole tree. It's optional; without it only body.sh gets the signal.
+  fs.writeFileSync(
+    path.join(runnerDir, 'launch.sh'),
+    `#!/bin/sh
+${dir}
+trap '' HUP
+if command -v setsid >/dev/null 2>&1; then
+  setsid sh "$d/body.sh" </dev/null >/dev/null 2>&1 &
+else
+  sh "$d/body.sh" </dev/null >/dev/null 2>&1 &
+fi
+echo $! >"$d/pid.tmp" && mv "$d/pid.tmp" "$d/pid"
+`
+  )
+  fs.writeFileSync(
+    path.join(runnerDir, 'kill.sh'),
+    `#!/bin/sh
+${dir}
+pid=$(cat "$d/pid") || exit 1
+kill -s TERM -- "-$pid" 2>/dev/null || kill -s TERM "$pid"
+`
+  )
+  return { runnerDir, containerDir }
+}
+
 export function generateContainerName(image: string): string {
   const nameWithTag = image.split('/').pop()
   const name = nameWithTag?.split(':').at(0)
