@@ -3,8 +3,15 @@ import * as os from 'os'
 import * as path from 'path'
 import * as stream from 'stream'
 import { spawnSync } from 'child_process'
-import { FileTail, readDetachedStepExitCode } from '../src/k8s'
-import { sleep, writeDetachedStepScripts } from '../src/k8s/utils'
+import {
+  FileTail,
+  readDetachedStepExitCode,
+  writeDetachedStepScripts
+} from '../src/k8s/detached-step'
+
+async function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
 
 // Runs the detached step scripts with the local sh. Passing RUNNER_TEMP as the
 // container temp dir makes the container paths and runner paths the same, so
@@ -61,21 +68,15 @@ describe('detached step', () => {
     expect(fs.existsSync(path.join(runnerDir, 'pid'))).toBe(true)
     expect(readDetachedStepExitCode(runnerDir)).toBeUndefined()
 
-    const stdout = collect()
-    const stderr = collect()
-    const outTail = new FileTail(path.join(runnerDir, 'out'), stdout.out)
-    const errTail = new FileTail(path.join(runnerDir, 'err'), stderr.out)
+    const output = collect()
+    const tail = new FileTail(path.join(runnerDir, 'out'), output.out)
     await sleep(300)
-    outTail.pump()
-    expect(stdout.text()).toBe('line one\n')
+    tail.pump()
+    expect(output.text()).toBe('line one\nto stderr\n')
 
     expect(await waitForExitCode(runnerDir)).toBe(3)
-    outTail.pump()
-    errTail.pump()
-    outTail.close()
-    errTail.close()
-    expect(stdout.text()).toBe('line one\nline two\n')
-    expect(stderr.text()).toBe('to stderr\n')
+    tail.finish()
+    expect(output.text()).toBe('line one\nto stderr\nline two\n')
   })
 
   it('stops the step with kill.sh', async () => {
@@ -91,6 +92,26 @@ describe('detached step', () => {
     expect(kill.status).toBe(0)
     // 128 + SIGTERM
     expect(await waitForExitCode(runnerDir)).toBe(143)
+  })
+
+  it('starts the step only once when launched again', async () => {
+    const script = path.join(runnerTemp, 'step.sh')
+    fs.writeFileSync(script, 'echo ran >>"$0.count"\n')
+    const { runnerDir } = writeDetachedStepScripts(
+      ['sh', '-e', script],
+      runnerTemp
+    )
+    expect(spawnSync('sh', [path.join(runnerDir, 'launch.sh')]).status).toBe(0)
+    expect(spawnSync('sh', [path.join(runnerDir, 'launch.sh')]).status).toBe(0)
+    expect(await waitForExitCode(runnerDir)).toBe(0)
+    await sleep(200)
+    expect(fs.readFileSync(`${script}.count`, 'utf8')).toBe('ran\n')
+  })
+
+  it('throws when the exit code file cannot be read', () => {
+    const runnerDir = path.join(runnerTemp, 'unreadable')
+    fs.mkdirSync(path.join(runnerDir, 'rc'), { recursive: true })
+    expect(() => readDetachedStepExitCode(runnerDir)).toThrow()
   })
 
   it('quotes command arguments', async () => {

@@ -18,10 +18,14 @@ import {
   mergeObjectMeta,
   useKubeScheduler,
   fixArgs,
-  sleep,
-  writeDetachedStepScripts,
-  DetachedStepPaths
+  sleep
 } from './utils'
+import {
+  DetachedStepPaths,
+  FileTail,
+  readDetachedStepExitCode,
+  writeDetachedStepScripts
+} from './detached-step'
 
 const kc = new k8s.KubeConfig()
 
@@ -381,13 +385,30 @@ export async function execPodStep(
   command: string[],
   podName: string,
   containerName: string,
-  stdin?: stream.Readable
+  stdin?: stream.Readable,
+  timeoutMs?: number
 ): Promise<void> {
   const exec = new k8s.Exec(kc)
   command = fixArgs(command)
   // Exec returns a websocket. If websocket fails, we should reject the promise. Otherwise, websocket will call a callback. Since at that point, websocket is not failing, we can safely resolve or reject the promise.
   await new Promise(function (resolve, reject) {
     let settled = false
+    let conn: Awaited<ReturnType<k8s.Exec['exec']>> | undefined
+    // A half-open connection never closes, so only a timeout catches it
+    const timer =
+      timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => {
+            if (!settled) {
+              settled = true
+              conn?.terminate()
+              reject(
+                new Error(
+                  `exec did not report an exit status within ${timeoutMs}ms`
+                )
+              )
+            }
+          }, timeoutMs)
     exec
       .exec(
         namespace(),
@@ -399,7 +420,11 @@ export async function execPodStep(
         stdin ?? null,
         false /* tty */,
         resp => {
+          if (settled) {
+            return
+          }
           settled = true
+          clearTimeout(timer)
           // kube.exec returns an error if exit code is not 0, but we can't actually get the exit code
           if (resp.status === 'Success') {
             resolve(resp.code)
@@ -415,12 +440,20 @@ export async function execPodStep(
         }
       )
       // eslint-disable-next-line github/no-then
-      .then(conn => {
+      .then(c => {
+        conn = c
+        if (settled) {
+          // timed out before the connection opened
+          c.terminate()
+          return
+        }
         // The status arrives before the close. A close without one means the
         // connection was cut (e.g. the API server went away). Without this the
         // promise never settles, node runs out of work and exits 0.
-        conn.on('close', (code, reason) => {
+        c.on('close', (code, reason) => {
           if (!settled) {
+            settled = true
+            clearTimeout(timer)
             reject(
               new Error(
                 `exec connection closed before the command reported an exit status (websocket ${code} ${reason})`
@@ -431,30 +464,31 @@ export async function execPodStep(
       })
       // If exec.exec fails, explicitly reject the outer promise
       // eslint-disable-next-line github/no-then
-      .catch(e => reject(e))
+      .catch(e => {
+        settled = true
+        clearTimeout(timer)
+        reject(e)
+      })
   })
 }
 
 const DETACHED_STEP_POLL_INTERVAL_MS = 250
 const DETACHED_STEP_POD_CHECK_INTERVAL_MS = 15 * 1000
-const DETACHED_STEP_LAUNCH_SETTLE_MS = 2 * 1000
+const DETACHED_STEP_LAUNCH_RETRY_MS = 2 * 1000
+const DETACHED_STEP_LAUNCH_TIMEOUT_MS = 30 * 1000
+const DETACHED_STEP_KILL_TIMEOUT_MS = 3 * 1000
 const DETACHED_STEP_CANCEL_GRACE_MS = 5 * 1000
 
 // Runs a command in the pod without holding an exec connection open for the
 // length of the step (see writeDetachedStepScripts). Output is streamed from
-// files on the shared work volume and the exit code is returned.
+// a file on the shared work volume and the exit code is returned.
 export async function execPodStepDetached(
   command: string[],
   podName: string,
   containerName: string
 ): Promise<number> {
   const paths = writeDetachedStepScripts(fixArgs(command))
-  const stdout = new FileTail(path.join(paths.runnerDir, 'out'), process.stdout)
-  const stderr = new FileTail(path.join(paths.runnerDir, 'err'), process.stderr)
-  const pump = (): void => {
-    stdout.pump()
-    stderr.pump()
-  }
+  const output = new FileTail(path.join(paths.runnerDir, 'out'), process.stdout)
 
   // The runner signals the hook to cancel a step. Handling the signal keeps
   // node alive long enough to stop the step in the pod.
@@ -466,19 +500,22 @@ export async function execPodStepDetached(
   process.on('SIGTERM', onSignal)
 
   try {
-    await launchDetachedStep(paths, podName, containerName)
+    // Read before launching: if the API is unreachable now, failing is safe
+    // because the step hasn't started. Read afterwards, a failure would leave
+    // no baseline to tell a restarted container from a running one.
     const initialRestarts = await getContainerRestartCount(
       podName,
       containerName
     )
+    await launchDetachedStep(paths, podName, containerName)
     let lastPodCheck = Date.now()
     let cancelDeadline: number | undefined
 
     while (true) {
-      pump()
+      output.pump()
       const exitCode = readDetachedStepExitCode(paths.runnerDir)
       if (exitCode !== undefined) {
-        pump()
+        output.finish()
         return exitCode
       }
 
@@ -488,13 +525,16 @@ export async function execPodStepDetached(
           await execPodStep(
             ['sh', `${paths.containerDir}/kill.sh`],
             podName,
-            containerName
+            containerName,
+            undefined,
+            DETACHED_STEP_KILL_TIMEOUT_MS
           )
         } catch (err) {
           core.debug(`stopping the step failed: ${err}`)
         }
       }
       if (cancelDeadline !== undefined && Date.now() > cancelDeadline) {
+        output.finish()
         throw new Error('the step was cancelled')
       }
 
@@ -506,7 +546,7 @@ export async function execPodStepDetached(
           initialRestarts
         )
         if (gone) {
-          pump()
+          output.finish()
           const lateExitCode = readDetachedStepExitCode(paths.runnerDir)
           if (lateExitCode !== undefined) {
             return lateExitCode
@@ -520,12 +560,13 @@ export async function execPodStepDetached(
   } finally {
     process.off('SIGINT', onSignal)
     process.off('SIGTERM', onSignal)
-    stdout.close()
-    stderr.close()
+    output.close()
     fs.rmSync(paths.runnerDir, { recursive: true, force: true })
   }
 }
 
+// launch.sh only starts the step once, so it's retried whenever the outcome
+// is unknown, including when the connection dropped after the step started.
 async function launchDetachedStep(
   paths: DetachedStepPaths,
   podName: string,
@@ -536,55 +577,30 @@ async function launchDetachedStep(
       await execPodStep(
         ['sh', `${paths.containerDir}/launch.sh`],
         podName,
-        containerName
+        containerName,
+        undefined,
+        DETACHED_STEP_LAUNCH_TIMEOUT_MS
       )
       return
     } catch (err) {
-      // The exec can fail after launch.sh already started the step, if the
-      // connection dropped before the status came back. Retrying then would
-      // run the step twice, so check for the pid file first.
-      await sleep(DETACHED_STEP_LAUNCH_SETTLE_MS)
-      if (fs.existsSync(path.join(paths.runnerDir, 'pid'))) {
-        return
-      }
       if (attempt >= MAX_RETRIES) {
         throw err
       }
       core.debug(`launching the step failed (${err}), retrying`)
+      await sleep(DETACHED_STEP_LAUNCH_RETRY_MS)
     }
   }
-}
-
-export function readDetachedStepExitCode(
-  runnerDir: string
-): number | undefined {
-  let content: string
-  try {
-    content = fs.readFileSync(path.join(runnerDir, 'rc'), 'utf8')
-  } catch {
-    return undefined
-  }
-  const exitCode = parseInt(content.trim(), 10)
-  if (Number.isNaN(exitCode)) {
-    throw new Error(`the step wrote an invalid exit code: ${content}`)
-  }
-  return exitCode
 }
 
 async function getContainerRestartCount(
   podName: string,
   containerName: string
 ): Promise<number> {
-  try {
-    const pod = await getPodByName(podName)
-    return (
-      pod.status?.containerStatuses?.find(c => c.name === containerName)
-        ?.restartCount ?? 0
-    )
-  } catch (err) {
-    core.debug(`could not read pod ${podName}: ${err}`)
-    return 0
-  }
+  const pod = await getPodByName(podName)
+  return (
+    pod.status?.containerStatuses?.find(c => c.name === containerName)
+      ?.restartCount ?? 0
+  )
 }
 
 // Returns why the step's process can no longer finish, or undefined if the
@@ -618,49 +634,6 @@ async function getDetachedStepContainerGone(
     return `container ${containerName} restarted`
   }
   return undefined
-}
-
-// Copies whatever has been appended to a file since the last pump.
-export class FileTail {
-  private fd: number | undefined
-  private position = 0
-  private readonly buffer = Buffer.alloc(64 * 1024)
-
-  constructor(
-    private readonly filePath: string,
-    private readonly out: stream.Writable
-  ) {}
-
-  pump(): void {
-    if (this.fd === undefined) {
-      try {
-        this.fd = fs.openSync(this.filePath, 'r')
-      } catch {
-        return // the step hasn't created it yet
-      }
-    }
-    while (true) {
-      const bytesRead = fs.readSync(
-        this.fd,
-        this.buffer,
-        0,
-        this.buffer.length,
-        this.position
-      )
-      if (bytesRead === 0) {
-        return
-      }
-      this.position += bytesRead
-      this.out.write(Buffer.from(this.buffer.subarray(0, bytesRead)))
-    }
-  }
-
-  close(): void {
-    if (this.fd !== undefined) {
-      fs.closeSync(this.fd)
-      this.fd = undefined
-    }
-  }
 }
 
 export async function waitForJobToComplete(jobName: string): Promise<void> {
