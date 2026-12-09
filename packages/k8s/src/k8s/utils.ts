@@ -109,13 +109,20 @@ export function containerVolumes(
   return mounts
 }
 
+// One location on the work volume, which the runner and job containers
+// mount at different paths.
+export interface SharedVolumePath {
+  runnerPath: string
+  containerPath: string
+}
+
 export function writeEntryPointScript(
   workingDirectory: string,
   entryPoint: string,
   entryPointArgs?: string[],
   prependPath?: string[],
   environmentVariables?: { [key: string]: string }
-): { containerPath: string; runnerPath: string } {
+): SharedVolumePath {
   let exportPath = ''
   if (prependPath?.length) {
     // TODO: remove compatibility with typeof prependPath === 'string' as we bump to next major version, the hooks will lose PrependPath compat with runners 2.293.0 and older

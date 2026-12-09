@@ -37,7 +37,7 @@ export async function runScriptStep(
       )
     }
   } catch (err) {
-    core.debug(`execPodStepDetached failed: ${err}`)
+    core.debug(`execPodStepDetached failed: ${JSON.stringify(err)}`)
     const message =
       (err as any)?.response?.body?.message || (err as Error)?.message || err
     throw new Error(`failed to run script step: ${message}`)

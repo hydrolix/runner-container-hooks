@@ -3,40 +3,52 @@ import * as path from 'path'
 import * as stream from 'stream'
 import { v1 as uuidv4 } from 'uuid'
 import * as shlex from 'shlex'
+// Type-only, so it doesn't load utils (and through it the kube client) at
+// runtime
+import type { SharedVolumePath } from './utils'
 
 // Kept free of the kube client so it can be tested without a cluster.
 
-export interface DetachedStepPaths {
-  runnerDir: string
-  containerDir: string
-}
-
-// Writes the scripts that run a step detached from the exec connection.
-// launch.sh starts body.sh in the background and returns right away, so the
-// exec that runs it is short-lived. body.sh runs the step with its output
-// redirected to a file on the shared work volume, then writes the exit code to
-// `rc`. The runner reads those files from its side of the volume, so an exec
-// connection dropping (e.g. an EKS API server being replaced) can't cut the
-// step short. kill.sh signals the step's process group on cancellation.
+/*
+ * The script connection from the runner to the container is now short-lived.
+ * Previously, the connection was a websocket that if disconnected, would cut
+ * the step short falsely marking it successful.
+ *
+ * The writeDetachedStepScript wraps the passed user commands with a
+ * script that handles, storing the exit code and output. The scripts and output
+ * are written to a shared working directory that both the runner and container
+ * access.
+ *
+ * 1. The runner uses the kubelet API to execute launch.sh
+ * 2. launch.sh starts body.sh in the backgound and returns right away.
+ * 3. body.sh run the user-defined command.
+ *   - Output goes to a file (_step/<uuid>/out) on the shared work volume.
+ *   - Return code is saved to a file (`rc`) on the shared work volume.
+ * 4. The runner reads the output and return code from the shared work volume.
+ *
+ */
 export function writeDetachedStepScripts(
   command: string[],
   containerTempDir = '/__w/_temp'
-): DetachedStepPaths {
+): SharedVolumePath {
   const id = uuidv4()
-  const runnerDir = path.join(process.env.RUNNER_TEMP as string, '_step', id)
-  const containerDir = `${containerTempDir}/_step/${id}`
-  fs.mkdirSync(runnerDir, { recursive: true })
+  const runnerPath = path.join(process.env.RUNNER_TEMP as string, '_step', id)
+  const containerPath = `${containerTempDir}/_step/${id}`
+  fs.mkdirSync(runnerPath, { recursive: true })
   // The job container can run as a different user than the runner
-  fs.chmodSync(runnerDir, 0o777)
+  fs.chmodSync(runnerPath, 0o777)
 
-  const dir = `d=${shlex.quote(containerDir)}`
-  // stdout and stderr share one file so their order is kept; the runner
-  // handles both streams the same way. body.sh outlives a TERM so it can still
-  // record the exit code: it forwards the signal to the step and waits again
-  // until the step has really exited. umask keeps the files readable by the
-  // runner whatever user the container runs as.
+  // Escape quotes to ensure it can be safely passed to shell
+  const dir = `d=${shlex.quote(containerPath)}`
+  // stdout and stderr share one file this ensures the output retains its
+  // order; the runner handles both streams the same way. If body.sh is sent
+  // TERM (kill.sh on cancel), it passes the signal to the command instead of
+  // dying, then waits for the command to actually exit so it can still write
+  // `rc` (a file containing the return code). A caught signal makes `wait` return early, hence the loop. umask
+  // keeps the files readable by the runner whatever user the container runs
+  // as.
   fs.writeFileSync(
-    path.join(runnerDir, 'body.sh'),
+    path.join(runnerPath, 'body.sh'),
     `#!/bin/sh
 ${dir}
 umask 022
@@ -58,7 +70,7 @@ echo "$rc" >"$d/rc.tmp" && mv "$d/rc.tmp" "$d/rc"
   // kill.sh can signal the whole tree. It's optional; without it only body.sh
   // gets the signal.
   fs.writeFileSync(
-    path.join(runnerDir, 'launch.sh'),
+    path.join(runnerPath, 'launch.sh'),
     `#!/bin/sh
 ${dir}
 mkdir "$d/launched" 2>/dev/null || exit 0
@@ -72,25 +84,26 @@ echo $! >"$d/pid.tmp" && mv "$d/pid.tmp" "$d/pid"
 `
   )
   fs.writeFileSync(
-    path.join(runnerDir, 'kill.sh'),
+    path.join(runnerPath, 'kill.sh'),
     `#!/bin/sh
 ${dir}
 pid=$(cat "$d/pid") || exit 1
 kill -s TERM -- "-$pid" 2>/dev/null || kill -s TERM "$pid"
 `
   )
-  return { runnerDir, containerDir }
+  return { runnerPath, containerPath }
 }
 
+// Reads the exit code from the step directory (its runner-side path).
 // Returns undefined until the step has written its exit code. Errors other
 // than the file not existing yet are thrown, so an unreadable file fails the
 // step instead of waiting on it forever.
 export function readDetachedStepExitCode(
-  runnerDir: string
+  stepRunnerPath: string
 ): number | undefined {
   let content: string
   try {
-    content = fs.readFileSync(path.join(runnerDir, 'rc'), 'utf8')
+    content = fs.readFileSync(path.join(stepRunnerPath, 'rc'), 'utf8')
   } catch (err) {
     if (isNotFound(err)) {
       return undefined

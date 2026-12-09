@@ -28,9 +28,9 @@ describe('detached step', () => {
     fs.rmSync(runnerTemp, { recursive: true, force: true })
   })
 
-  async function waitForExitCode(runnerDir: string): Promise<number> {
+  async function waitForExitCode(stepPath: string): Promise<number> {
     for (let i = 0; i < 100; i++) {
-      const exitCode = readDetachedStepExitCode(runnerDir)
+      const exitCode = readDetachedStepExitCode(stepPath)
       if (exitCode !== undefined) {
         return exitCode
       }
@@ -56,25 +56,25 @@ describe('detached step', () => {
       script,
       'echo "line one"\necho "to stderr" >&2\nsleep 1\necho "line two"\nexit 3\n'
     )
-    const { runnerDir } = writeDetachedStepScripts(
+    const { runnerPath: stepPath } = writeDetachedStepScripts(
       ['sh', '-e', script],
       runnerTemp
     )
 
     const started = Date.now()
-    const launch = spawnSync('sh', [path.join(runnerDir, 'launch.sh')])
+    const launch = spawnSync('sh', [path.join(stepPath, 'launch.sh')])
     expect(launch.status).toBe(0)
     expect(Date.now() - started).toBeLessThan(1000)
-    expect(fs.existsSync(path.join(runnerDir, 'pid'))).toBe(true)
-    expect(readDetachedStepExitCode(runnerDir)).toBeUndefined()
+    expect(fs.existsSync(path.join(stepPath, 'pid'))).toBe(true)
+    expect(readDetachedStepExitCode(stepPath)).toBeUndefined()
 
     const output = collect()
-    const tail = new FileTail(path.join(runnerDir, 'out'), output.out)
+    const tail = new FileTail(path.join(stepPath, 'out'), output.out)
     await sleep(300)
     tail.pump()
     expect(output.text()).toBe('line one\nto stderr\n')
 
-    expect(await waitForExitCode(runnerDir)).toBe(3)
+    expect(await waitForExitCode(stepPath)).toBe(3)
     tail.finish()
     expect(output.text()).toBe('line one\nto stderr\nline two\n')
   })
@@ -82,46 +82,46 @@ describe('detached step', () => {
   it('stops the step with kill.sh', async () => {
     const script = path.join(runnerTemp, 'step.sh')
     fs.writeFileSync(script, 'sleep 30\n')
-    const { runnerDir } = writeDetachedStepScripts(
+    const { runnerPath: stepPath } = writeDetachedStepScripts(
       ['sh', '-e', script],
       runnerTemp
     )
-    spawnSync('sh', [path.join(runnerDir, 'launch.sh')])
+    spawnSync('sh', [path.join(stepPath, 'launch.sh')])
 
-    const kill = spawnSync('sh', [path.join(runnerDir, 'kill.sh')])
+    const kill = spawnSync('sh', [path.join(stepPath, 'kill.sh')])
     expect(kill.status).toBe(0)
     // 128 + SIGTERM
-    expect(await waitForExitCode(runnerDir)).toBe(143)
+    expect(await waitForExitCode(stepPath)).toBe(143)
   })
 
   it('starts the step only once when launched again', async () => {
     const script = path.join(runnerTemp, 'step.sh')
     fs.writeFileSync(script, 'echo ran >>"$0.count"\n')
-    const { runnerDir } = writeDetachedStepScripts(
+    const { runnerPath: stepPath } = writeDetachedStepScripts(
       ['sh', '-e', script],
       runnerTemp
     )
-    expect(spawnSync('sh', [path.join(runnerDir, 'launch.sh')]).status).toBe(0)
-    expect(spawnSync('sh', [path.join(runnerDir, 'launch.sh')]).status).toBe(0)
-    expect(await waitForExitCode(runnerDir)).toBe(0)
+    expect(spawnSync('sh', [path.join(stepPath, 'launch.sh')]).status).toBe(0)
+    expect(spawnSync('sh', [path.join(stepPath, 'launch.sh')]).status).toBe(0)
+    expect(await waitForExitCode(stepPath)).toBe(0)
     await sleep(200)
     expect(fs.readFileSync(`${script}.count`, 'utf8')).toBe('ran\n')
   })
 
   it('throws when the exit code file cannot be read', () => {
-    const runnerDir = path.join(runnerTemp, 'unreadable')
-    fs.mkdirSync(path.join(runnerDir, 'rc'), { recursive: true })
-    expect(() => readDetachedStepExitCode(runnerDir)).toThrow()
+    const stepPath = path.join(runnerTemp, 'unreadable')
+    fs.mkdirSync(path.join(stepPath, 'rc'), { recursive: true })
+    expect(() => readDetachedStepExitCode(stepPath)).toThrow()
   })
 
   it('quotes command arguments', async () => {
-    const { runnerDir } = writeDetachedStepScripts(
+    const { runnerPath: stepPath } = writeDetachedStepScripts(
       ['sh', '-c', 'echo "$0"', "it's $HOME"],
       runnerTemp
     )
-    spawnSync('sh', [path.join(runnerDir, 'launch.sh')])
-    expect(await waitForExitCode(runnerDir)).toBe(0)
-    expect(fs.readFileSync(path.join(runnerDir, 'out'), 'utf8')).toBe(
+    spawnSync('sh', [path.join(stepPath, 'launch.sh')])
+    expect(await waitForExitCode(stepPath)).toBe(0)
+    expect(fs.readFileSync(path.join(stepPath, 'out'), 'utf8')).toBe(
       "it's $HOME\n"
     )
   })

@@ -18,10 +18,10 @@ import {
   mergeObjectMeta,
   useKubeScheduler,
   fixArgs,
-  sleep
+  sleep,
+  SharedVolumePath
 } from './utils'
 import {
-  DetachedStepPaths,
   FileTail,
   readDetachedStepExitCode,
   writeDetachedStepScripts
@@ -394,21 +394,20 @@ export async function execPodStep(
   await new Promise(function (resolve, reject) {
     let settled = false
     let conn: Awaited<ReturnType<k8s.Exec['exec']>> | undefined
+    const timeoutWrapper = (): void => {
+      if (!settled) {
+        settled = true
+        conn?.terminate()
+        reject(
+          new Error(`exec did not report an exit status within ${timeoutMs}ms`)
+        )
+      }
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined = undefined
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(timeoutWrapper, timeoutMs)
+    }
     // A half-open connection never closes, so only a timeout catches it
-    const timer =
-      timeoutMs === undefined
-        ? undefined
-        : setTimeout(() => {
-            if (!settled) {
-              settled = true
-              conn?.terminate()
-              reject(
-                new Error(
-                  `exec did not report an exit status within ${timeoutMs}ms`
-                )
-              )
-            }
-          }, timeoutMs)
     exec
       .exec(
         namespace(),
@@ -487,8 +486,11 @@ export async function execPodStepDetached(
   podName: string,
   containerName: string
 ): Promise<number> {
-  const paths = writeDetachedStepScripts(fixArgs(command))
-  const output = new FileTail(path.join(paths.runnerDir, 'out'), process.stdout)
+  const stepDirectory = writeDetachedStepScripts(fixArgs(command))
+  const output = new FileTail(
+    path.join(stepDirectory.runnerPath, 'out'),
+    process.stdout
+  )
 
   // The runner signals the hook to cancel a step. Handling the signal keeps
   // node alive long enough to stop the step in the pod.
@@ -500,20 +502,22 @@ export async function execPodStepDetached(
   process.on('SIGTERM', onSignal)
 
   try {
-    // Read before launching: if the API is unreachable now, failing is safe
-    // because the step hasn't started. Read afterwards, a failure would leave
-    // no baseline to tell a restarted container from a running one.
+    // If kubernetes restarts the container before it finishes, we need to mark
+    // the step as failed due to restart. To determine if the container was
+    // restarted mid-step, we have to know the number of restarts before the
+    // step was launched. If we are unable to get the count fail here without
+    // Running the step.
     const initialRestarts = await getContainerRestartCount(
       podName,
       containerName
     )
-    await launchDetachedStep(paths, podName, containerName)
+    await launchDetachedStep(stepDirectory, podName, containerName)
     let lastPodCheck = Date.now()
     let cancelDeadline: number | undefined
 
     while (true) {
       output.pump()
-      const exitCode = readDetachedStepExitCode(paths.runnerDir)
+      const exitCode = readDetachedStepExitCode(stepDirectory.runnerPath)
       if (exitCode !== undefined) {
         output.finish()
         return exitCode
@@ -523,7 +527,7 @@ export async function execPodStepDetached(
         cancelDeadline = Date.now() + DETACHED_STEP_CANCEL_GRACE_MS
         try {
           await execPodStep(
-            ['sh', `${paths.containerDir}/kill.sh`],
+            ['sh', `${stepDirectory.containerPath}/kill.sh`],
             podName,
             containerName,
             undefined,
@@ -547,7 +551,9 @@ export async function execPodStepDetached(
         )
         if (gone) {
           output.finish()
-          const lateExitCode = readDetachedStepExitCode(paths.runnerDir)
+          const lateExitCode = readDetachedStepExitCode(
+            stepDirectory.runnerPath
+          )
           if (lateExitCode !== undefined) {
             return lateExitCode
           }
@@ -561,21 +567,21 @@ export async function execPodStepDetached(
     process.off('SIGINT', onSignal)
     process.off('SIGTERM', onSignal)
     output.close()
-    fs.rmSync(paths.runnerDir, { recursive: true, force: true })
+    fs.rmSync(stepDirectory.runnerPath, { recursive: true, force: true })
   }
 }
 
 // launch.sh only starts the step once, so it's retried whenever the outcome
 // is unknown, including when the connection dropped after the step started.
 async function launchDetachedStep(
-  paths: DetachedStepPaths,
+  stepDirectory: SharedVolumePath,
   podName: string,
   containerName: string
 ): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
       await execPodStep(
-        ['sh', `${paths.containerDir}/launch.sh`],
+        ['sh', `${stepDirectory.containerPath}/launch.sh`],
         podName,
         containerName,
         undefined,
@@ -612,6 +618,7 @@ async function getDetachedStepContainerGone(
   initialRestarts: number
 ): Promise<string | undefined> {
   let pod: k8s.V1Pod
+
   try {
     pod = await getPodByName(podName)
   } catch (err) {
@@ -621,18 +628,22 @@ async function getDetachedStepContainerGone(
     core.debug(`could not read pod ${podName}: ${err}`)
     return undefined
   }
+
   const status = pod.status?.containerStatuses?.find(
     c => c.name === containerName
   )
+
   const terminated = status?.state?.terminated
   if (terminated) {
     return `container ${containerName} exited (${
       terminated.reason ?? 'unknown reason'
     }, exit code ${terminated.exitCode})`
   }
+
   if ((status?.restartCount ?? 0) > initialRestarts) {
     return `container ${containerName} restarted`
   }
+
   return undefined
 }
 
