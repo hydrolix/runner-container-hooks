@@ -22,6 +22,7 @@ import {
   SharedVolumePath
 } from './utils'
 import {
+  AliveFifo,
   FileTail,
   readDetachedStepExitCode,
   writeDetachedStepScripts
@@ -477,6 +478,7 @@ const DETACHED_STEP_LAUNCH_RETRY_MS = 2 * 1000
 const DETACHED_STEP_LAUNCH_TIMEOUT_MS = 30 * 1000
 const DETACHED_STEP_KILL_TIMEOUT_MS = 3 * 1000
 const DETACHED_STEP_CANCEL_GRACE_MS = 5 * 1000
+const DETACHED_STEP_KILL_RESEND_MS = 1000
 
 // Runs a command in the pod without holding an exec connection open for the
 // length of the step (see writeDetachedStepScripts). Output is streamed from
@@ -491,6 +493,7 @@ export async function execPodStepDetached(
     path.join(stepDirectory.runnerPath, 'out'),
     process.stdout
   )
+  const alive = new AliveFifo(path.join(stepDirectory.runnerPath, 'alive'))
 
   // The runner signals the hook to cancel a step. Handling the signal keeps
   // node alive long enough to stop the step in the pod.
@@ -514,6 +517,7 @@ export async function execPodStepDetached(
     await launchDetachedStep(stepDirectory, podName, containerName)
     let lastPodCheck = Date.now()
     let cancelDeadline: number | undefined
+    let lastKill = 0
 
     while (true) {
       output.pump()
@@ -523,19 +527,27 @@ export async function execPodStepDetached(
         return exitCode
       }
 
-      if (cancelled && cancelDeadline === undefined) {
-        cancelDeadline = Date.now() + DETACHED_STEP_CANCEL_GRACE_MS
-        try {
-          await execPodStep(
-            ['sh', `${stepDirectory.containerPath}/kill.sh`],
-            podName,
-            containerName,
-            undefined,
-            DETACHED_STEP_KILL_TIMEOUT_MS
-          )
-        } catch (err) {
-          core.debug(`stopping the step failed: ${err}`)
+      // body.sh died without recording an exit code (e.g. the step ran
+      // kill -9 on it). Check rc again in case it finished in between.
+      if (alive.isClosed()) {
+        output.finish()
+        const lateExitCode = readDetachedStepExitCode(stepDirectory.runnerPath)
+        if (lateExitCode !== undefined) {
+          return lateExitCode
         }
+        // The command's processes can outlive body.sh. Its process group
+        // still exists while any of them run, so kill.sh still reaches them.
+        await stopDetachedStep(stepDirectory, podName, containerName)
+        throw new Error('the step exited without recording an exit code')
+      }
+
+      // kill.sh is re-sent until the step exits: a TERM can be lost, e.g.
+      // when it reaches the command after it was forked but before it started
+      // running, while it still has body.sh's trap.
+      if (cancelled && Date.now() - lastKill >= DETACHED_STEP_KILL_RESEND_MS) {
+        cancelDeadline ??= Date.now() + DETACHED_STEP_CANCEL_GRACE_MS
+        lastKill = Date.now()
+        await stopDetachedStep(stepDirectory, podName, containerName)
       }
       if (cancelDeadline !== undefined && Date.now() > cancelDeadline) {
         output.finish()
@@ -568,6 +580,25 @@ export async function execPodStepDetached(
     process.off('SIGTERM', onSignal)
     output.close()
     fs.rmSync(stepDirectory.runnerPath, { recursive: true, force: true })
+  }
+}
+
+// Best effort: signals the step's process group with kill.sh.
+async function stopDetachedStep(
+  stepDirectory: SharedVolumePath,
+  podName: string,
+  containerName: string
+): Promise<void> {
+  try {
+    await execPodStep(
+      ['sh', `${stepDirectory.containerPath}/kill.sh`],
+      podName,
+      containerName,
+      undefined,
+      DETACHED_STEP_KILL_TIMEOUT_MS
+    )
+  } catch (err) {
+    core.debug(`stopping the step failed: ${err}`)
   }
 }
 
